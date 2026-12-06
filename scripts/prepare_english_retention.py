@@ -19,15 +19,11 @@ from typing import Iterable
 import torch
 
 from nanodecision2.data import CacheDataset
+from nanodecision2.runtime import sha256 as file_sha256
 
 
 TASKS = ("topic", "spam", "phishing")
 DEFAULT_TRAIN_CAPS = {"topic": 1500, "spam": 700, "phishing": 400}
-
-
-def file_sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def json_sha256(value: object) -> str:
@@ -106,7 +102,13 @@ def ordered_groups(groups: dict, seed: int, task: str, split: str) -> list[list[
     """Interleave hard-label buckets to avoid majority-label-only retention sets."""
     buckets: dict[tuple, list[tuple[str, list[tuple[int, dict]]]]] = collections.defaultdict(list)
     for state, rows in groups.items():
-        signatures = tuple(sorted(hard_label(row) for _, row in rows))
+        labels = []
+        for _, row in rows:
+            label = hard_label(row)
+            if label is None:
+                raise ValueError("Retention groups require hard training labels")
+            labels.append(label)
+        signatures = tuple(sorted(labels))
         digest = state_digest(state)
         order = hashlib.sha256(f"{seed}:{task}:{split}:{digest}".encode()).hexdigest()
         buckets[signatures].append((order, rows))
@@ -165,9 +167,11 @@ def cell_counts(rows: Iterable[dict]) -> dict[str, int]:
 
 
 def label_counts(rows: Iterable[dict]) -> dict[str, int]:
-    counts = collections.Counter()
+    counts: collections.Counter[str] = collections.Counter()
     for row in rows:
         label = hard_label(row)
+        if label is None:
+            raise ValueError("Expected a hard retention label for the audit")
         counts[f'{row["task"]}/{label[0]}choices/label{label[1]}'] += 1
     return dict(sorted(counts.items()))
 
@@ -204,7 +208,7 @@ def prepare(args: argparse.Namespace) -> None:
             protected_audits.append(audit)
 
         replay = {}
-        replay_discarded = collections.Counter()
+        replay_discarded: collections.Counter[str] = collections.Counter()
         replay_languages = set()
         for cell, indices in sorted(original_replay.items()):
             retained = []
@@ -235,7 +239,7 @@ def prepare(args: argparse.Namespace) -> None:
         groups_by_task: dict[str, dict[tuple[int, ...], list[tuple[int, dict]]]] = {
             task: collections.defaultdict(list) for task in TASKS
         }
-        rejected = collections.Counter()
+        rejected: collections.Counter[str] = collections.Counter()
         for index in candidate_indices:
             row = source[index]
             task = row.get("task")

@@ -2,7 +2,6 @@
 
 import argparse
 from collections import defaultdict
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -14,15 +13,11 @@ from torch.nn import functional as F
 
 from .data import CacheDataset, collate
 from .losses import proper_loss
+from .runtime import sha256
 from .training import INPUTS, atomic_save, read_model, validate
 
 
 FOCUS = ("phishing", "spam", "topic")
-
-
-def sha256(path):
-    with Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def install_initial_parameters(model, initial):
@@ -67,6 +62,30 @@ def sampled_targets(rows, rng):
             if not pools.get(task):
                 pools[task] = rng.sample(cells[task], len(cells[task]))
             yield pools[task].pop()
+
+
+@torch.inference_mode()
+def prioritize_difficult_rows(model, rows, fraction, device):
+    """Rank original training examples by the frozen seed's supervised loss."""
+    if fraction == 1.0:
+        return rows
+    ranked = defaultdict(list)
+    for start in range(0, len(rows), 24):
+        part = rows[start:start + 24]
+        batch = {key: tensor.to(device) for key, tensor in collate(part, model.cfg.pad_token_id).items()}
+        logits = model(**{key: batch[key] for key in INPUTS})
+        _, detail = proper_loss(logits, batch["target"], batch["option_mask"],
+                                batch["values"], batch["ordinal_mask"])
+        for index, score in enumerate(detail["nll"].tolist(), start):
+            ranked[rows[index]["task"]].append((score, index))
+    chosen = []
+    for task in FOCUS:
+        entries = ranked[task]
+        if not entries:
+            raise ValueError(f"No original training samples for {task}")
+        take = max(1, math.ceil(len(entries) * fraction))
+        chosen.extend(rows[index] for _, index in sorted(entries, key=lambda item: (-item[0], item[1]))[:take])
+    return chosen
 
 
 def replay_cells(replay):
@@ -117,6 +136,8 @@ def train(args):
         raise ValueError("Training dimensions must be positive")
     if args.batch_size % len(FOCUS):
         raise ValueError("Batch size must divide evenly among three English tasks")
+    if not 0 < args.hard_fraction <= 1:
+        raise ValueError("Hard-example fraction must be between zero and one")
     if not all(math.isfinite(value) and value > 0 for value in (
         args.encoder_lr, args.head_lr, args.kl, args.brier_weight, args.replay_weight,
     )):
@@ -131,7 +152,6 @@ def train(args):
     if initial["parent_sha256"] != parent_digest:
         raise ValueError("Continuation checkpoint does not identify the base model")
     prepared = torch.load(args.prepared, map_location="cpu", weights_only=True)
-    focus = sampled_targets(prepared["train"], rng)
     replay = replay_cells(prepared["replay"])
     cache = CacheDataset(args.cache, "train")
     try:
@@ -144,6 +164,8 @@ def train(args):
             install_initial_parameters(model, initial["parameters"])
             model.to(args.device).requires_grad_(False)
         teacher.eval()
+        targets = prioritize_difficult_rows(teacher, prepared["train"], args.hard_fraction, args.device)
+        focus = sampled_targets(targets, rng)
         if args.layers > len(student.encoder.layers):
             raise ValueError("Requested more trainable layers than the base model has")
         for layer in student.encoder.layers[-args.layers:]:
@@ -161,11 +183,12 @@ def train(args):
         settings = {
             **{name: getattr(args, name) for name in (
                 "encoder_lr", "head_lr", "layers", "batch_size", "accumulation", "kl",
-                "brier_weight", "replay_weight", "eval_every", "seed", "device", "bf16",
+                "brier_weight", "replay_weight", "eval_every", "seed", "device", "bf16", "hard_fraction",
             )},
             "seed_checkpoint_sha256": reference_digest,
             "prepared_sha256": sha256(args.prepared),
             "cache_fingerprint": prepared["cache_fingerprint"],
+            "focus_rows": len(targets),
         }
         begin = time.monotonic()
         with (args.out / "progress.jsonl").open("x", encoding="utf-8") as log:
@@ -238,6 +261,8 @@ def main():
     parser.add_argument("--kl", type=float, default=2.0)
     parser.add_argument("--brier-weight", type=float, default=.8)
     parser.add_argument("--replay-weight", type=float, default=.5)
+    parser.add_argument("--hard-fraction", type=float, default=1.0,
+                        help="Per-task share of original train rows ranked by frozen-seed NLL")
     train(parser.parse_args())
 
 
